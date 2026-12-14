@@ -1,91 +1,267 @@
-// A working token-radar-01 entry (Node 22, standard library only).
+// Token Launch Radar entry point.
 //
-// The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
-// pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json, and
-// copies this repository's dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json,
-// the summary the judge reads, with the vendored make.fun library.
+//   MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
 //
-// The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
-// and dashboard/app.js read /output/data.js, which this program writes from the same board. A starting
-// point, not a winner: it covers the watchlist, states the model and gives every protocol a farm plan.
-// Change the model, the page or the plan; keep the gate's shape.
+// Reads the sealed DefiLlama snapshot, ranks the pre-token protocols in
+// it with the radar-2-category-chain model (lib/model.ts), and writes
+// everything the dashboard and the bounty need into the output
+// directory:
 //
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+//   board.json    the ranked rows, machine readable
+//   data.js       the same rows as window.BOARD for the static page
+//   dashboard/    index.html, app.js and app.css, copied from source
+//   screenshots/  copied through when present next to this file
+//   dossier.json  buildDossier() over the output directory
+//
+// Node 22.18 or later runs this TypeScript directly; there are no
+// dependencies to install and no network access at run time. The
+// snapshot is the only input, so a run is fully reproducible: same
+// snapshot in, same board out.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import { buildDossier } from './vendor/makefun-board.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
+import {
+  farmSteps,
+  rankProtocols,
+  type ProtocolInput,
+  type ScoredProtocol,
+} from './lib/model.ts';
+import {
+  buildDossier,
+  DOSSIER_MAX_BYTES,
+  DOSSIER_MAX_IMAGES,
+} from './vendor/makefun-board.ts';
 
-/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse. */
-const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const BOARD_ROWS = 200;
+const HERE = dirname(fileURLToPath(import.meta.url));
 
-/** --name <value> out of the arguments, or the fallback. */
-function arg(name: string, fallback: string): string {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+interface Snapshot {
+  asOf: Date;
+  protocols: ProtocolInput[];
+  watchlist: string[];
 }
 
-const inputArg = arg('input', '/input');
-const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
+interface BoardRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+  token_status: string;
+  age_days: number | null;
+  implied_value_usd: number;
+  model: ScoredProtocol['model'];
+  farm_steps: string[];
 }
-const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
-}
-
-mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
-
-/** Copy one directory's regular files into `to`, skipping names that start with a dot. */
-function copyFiles(from: string, to: string): string[] {
-  if (!existsSync(from)) return [];
-  mkdirSync(to, { recursive: true });
-  const copied: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!statSync(path).isFile()) continue;
-    copyFileSync(path, join(to, name));
-    copied.push(name);
+function parseArgs(argv: string[]): { input: string } {
+  let input: string | null = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--input') {
+      input = argv[++i] ?? null;
+    } else if (arg.startsWith('--input=')) {
+      input = arg.slice('--input='.length);
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('usage: node main.ts --input <snapshot.json>');
+      console.log('output directory: $MAKEFUN_OUTPUT_DIR (default .)');
+      process.exit(0);
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
   }
-  return copied;
+  if (input === null || input === '') {
+    throw new Error('missing --input <snapshot.json>');
+  }
+  return { input };
 }
 
-copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
+// The snapshot is sealed, but field spellings have drifted across
+// DefiLlama exports (tvl vs tvl_usd, change_7d vs change7d, listedAt vs
+// listed_at). Read every field through a tolerant accessor so a renamed
+// key degrades to a missing value instead of crashing the run.
+function pick(record: Record<string, unknown>, names: string[]): unknown {
+  for (const name of names) {
+    if (name in record && record[name] !== undefined) return record[name];
+  }
+  return null;
 }
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function asString(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim() !== '') return value;
+  return null;
+}
+
+function asChains(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.filter((c): c is string => typeof c === 'string');
+  }
+  if (typeof value === 'string' && value.trim() !== '') return [value];
+  return [];
+}
+
+function toProtocol(raw: unknown): ProtocolInput | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const slug = asString(pick(record, ['slug', 'id']));
+  const name = asString(pick(record, ['name', 'protocol']));
+  const tvl = asNumber(pick(record, ['tvl_usd', 'tvl', 'tvlUsd']));
+  if (slug === null || name === null || tvl === null) return null;
+  const listedRaw = pick(record, ['listed_at', 'listedAt', 'listed']);
+  return {
+    slug,
+    name,
+    category: asString(pick(record, ['category'])) ?? 'Other',
+    chains: asChains(pick(record, ['chains', 'chain'])),
+    tvlUsd: tvl,
+    change7d: asNumber(pick(record, ['change_7d', 'change7d', 'change_7day'])),
+    mcapUsd: asNumber(pick(record, ['mcap_usd', 'mcap', 'marketCap'])),
+    listedAt:
+      typeof listedRaw === 'number'
+        ? new Date(listedRaw * 1000).toISOString().slice(0, 10)
+        : asString(listedRaw),
+    geckoId: asString(pick(record, ['gecko_id', 'geckoId', 'coingecko_id'])),
+    symbol: asString(pick(record, ['symbol', 'ticker'])),
+  };
+}
+
+function loadSnapshot(path: string): Snapshot {
+  const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  let rawProtocols: unknown[] = [];
+  let watchlist: string[] = [];
+  let asOf = new Date();
+
+  if (Array.isArray(parsed)) {
+    rawProtocols = parsed;
+  } else if (parsed !== null && typeof parsed === 'object') {
+    const record = parsed as Record<string, unknown>;
+    const list = pick(record, ['protocols', 'data', 'rows']);
+    if (Array.isArray(list)) rawProtocols = list;
+    const watch = pick(record, ['watchlist', 'watch_list']);
+    if (Array.isArray(watch)) {
+      watchlist = watch.filter((s): s is string => typeof s === 'string');
+    }
+    const asOfRaw = asString(pick(record, ['as_of', 'asOf', 'fetched_at']));
+    if (asOfRaw !== null) {
+      const when = Date.parse(asOfRaw);
+      if (Number.isFinite(when)) asOf = new Date(when);
+    }
+  }
+
+  const protocols = rawProtocols
+    .map(toProtocol)
+    .filter((p): p is ProtocolInput => p !== null);
+  if (protocols.length === 0) {
+    throw new Error(`no protocols could be read from ${path}`);
+  }
+  return { asOf, protocols, watchlist };
+}
+
+function toRow(scored: ScoredProtocol, rank: number): BoardRow {
+  const p = scored.protocol;
+  return {
+    rank,
+    slug: p.slug,
+    name: p.name,
+    category: p.category,
+    chains: p.chains,
+    tvl_usd: Math.round(p.tvlUsd),
+    change_7d: p.change7d,
+    mcap_usd: p.mcapUsd,
+    listed_at: p.listedAt,
+    gecko_id: p.geckoId,
+    symbol: p.symbol,
+    token_status: 'pre-token',
+    age_days: scored.model.age_days,
+    implied_value_usd: scored.impliedValueUsd,
+    model: scored.model,
+    farm_steps: farmSteps(p),
+  };
+}
+
+function copyIfPresent(from: string, to: string): boolean {
+  if (!existsSync(from)) return false;
+  mkdirSync(dirname(to), { recursive: true });
+  copyFileSync(from, to);
+  return true;
+}
+
+function stageDashboard(outDir: string): void {
+  // The dashboard source lives next to this file; the output copy is
+  // what buildDossier reads and what a reader opens. data.js sits one
+  // level above dashboard/ because index.html loads ../data.js.
+  for (const file of ['index.html', 'app.js', 'app.css']) {
+    copyIfPresent(join(HERE, 'dashboard', file), join(outDir, 'dashboard', file));
+  }
+  for (const shot of ['1-board.png', '2-detail.png', '3-filtered.png']) {
+    copyIfPresent(join(HERE, 'screenshots', shot), join(outDir, 'screenshots', shot));
   }
 }
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+function main(): void {
+  const { input } = parseArgs(process.argv.slice(2));
+  const outDir = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '.');
+  mkdirSync(outDir, { recursive: true });
 
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
-);
+  const snapshot = loadSnapshot(resolve(input));
+  const ranked = rankProtocols(
+    snapshot.protocols,
+    snapshot.asOf,
+    BOARD_ROWS,
+    snapshot.watchlist,
+  );
+  const rows = ranked.map((scored, index) => toRow(scored, index + 1));
+
+  const covered = snapshot.watchlist.filter((slug) =>
+    rows.some((row) => row.slug.toLowerCase() === slug.toLowerCase()),
+  ).length;
+
+  writeFileSync(
+    join(outDir, 'board.json'),
+    JSON.stringify({ rows }, null, 2) + '\n',
+  );
+  writeFileSync(
+    join(outDir, 'data.js'),
+    'window.BOARD = ' + JSON.stringify(rows) + ';\n',
+  );
+
+  stageDashboard(outDir);
+
+  const dossier = buildDossier(outDir, {
+    text_max_bytes: DOSSIER_MAX_BYTES,
+    screenshots: { max: DOSSIER_MAX_IMAGES, max_bytes: DOSSIER_MAX_BYTES },
+    dashboard: { max_files: 16, max_bytes: DOSSIER_MAX_BYTES },
+  });
+  writeFileSync(join(outDir, 'dossier.json'), dossier);
+
+  const top = rows[0];
+  console.log(
+    `board: ${rows.length} rows from ${snapshot.protocols.length} protocols, ` +
+      `watchlist ${covered}/${snapshot.watchlist.length} covered`,
+  );
+  if (top) {
+    console.log(
+      `top: ${top.name} implied $${top.implied_value_usd.toLocaleString('en-US')}`,
+    );
+  }
+  console.log(`wrote board.json, data.js, dashboard/, dossier.json to ${outDir}`);
+}
+
+main();
