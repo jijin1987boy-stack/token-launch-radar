@@ -18,7 +18,7 @@
 // snapshot is the only input, so a run is fully reproducible: same
 // snapshot in, same board out.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -79,7 +79,9 @@ function parseArgs(argv: string[]): { input: string } {
     }
   }
   if (input === null || input === '') {
-    throw new Error('missing --input <snapshot.json>');
+    const inputDir = process.env.MAKEFUN_INPUT_DIR;
+    if (!inputDir) throw new Error('missing --input <snapshot.json>');
+    input = join(inputDir, 'snapshot.json');
   }
   return { input };
 }
@@ -198,8 +200,9 @@ function toRow(scored: ScoredProtocol, rank: number): BoardRow {
 
 function copyIfPresent(from: string, to: string): boolean {
   if (!existsSync(from)) return false;
-  mkdirSync(dirname(to), { recursive: true });
+  mkdirSync(dirname(to), { recursive: true, mode: 0o755 });
   copyFileSync(from, to);
+  chmodSync(to, 0o644);
   return true;
 }
 
