@@ -235,7 +235,7 @@ function main(): void {
 
   writeFileSync(
     join(outDir, 'board.json'),
-    JSON.stringify({ rows }, null, 2) + '\n',
+    JSON.stringify({ rows }) + '\n',
   );
   writeFileSync(
     join(outDir, 'data.js'),
